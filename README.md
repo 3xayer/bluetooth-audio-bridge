@@ -105,12 +105,13 @@ app/                  The menu bar app (Objective-C)
   src/AACPlayer.m     AAC decoding (AudioToolbox), adaptive jitter buffer, output
   src/latm.c          LATM/LOAS parser for A2DP AAC payloads
   src/AVRCP.m         Remote control: play/pause/skip, titles, absolute volume
+  src/PacedWriter.m   Keeps a gap between messages, which sources reject when merged
   src/LinkPriority.m  Radio priority for the audio link
   src/AppDelegate.m   Menu bar UI, settings, reconnect logic
   src/MenuViews.m     Menu rows, player card and volume slider
   src/SystemVolume.m  The Mac's output volume
   third_party/sbc/    Android's SBC decoder
-  tests/run.sh        Unit tests (AVDTP message splitting, jitter buffer/resampler, LATM parser)
+  tests/run.sh        Unit tests (signaling, remote control, jitter buffer/resampler, LATM, SBC)
 firetv-helper/        Android helper app + pair.sh (one-time Fire TV pairing over ADB)
 probe/                Development and diagnostic tool (scan, caps, raw capture, decode and stall tests)
 ```

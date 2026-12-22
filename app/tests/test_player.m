@@ -5,7 +5,6 @@
 #include <math.h>
 
 @interface AACPlayer (Tests)
-- (void)testPushPCM:(const float *)pcm frames:(size_t)frames;
 - (size_t)testRender:(float *)out;
 @end
 
@@ -35,7 +34,7 @@ static void runSine(double hz, double maxStepFactor, double rmsTolerance) {
             float v = (float)(amp * sin(w * t));
             in[2 * i] = v; in[2 * i + 1] = v;
         }
-        if (pushFrames) [p testPushPCM:in frames:pushFrames];
+        if (pushFrames) [p pushPCM:in frames:pushFrames];
         size_t n = [p testRender:out];
         owed += n;
         if (iter < 30) { last = out[2 * (n - 1)]; continue; }   // skip the prebuffer start
@@ -78,7 +77,7 @@ static void runStalls(double maxStepLimit) {
                 float v = (float)(amp * sin(w * t));
                 in[2 * i] = v; in[2 * i + 1] = v;
             }
-            [p testPushPCM:in frames:1024];
+            [p pushPCM:in frames:1024];
             owed -= 1024;
         }
         size_t n = [p testRender:out];
@@ -100,8 +99,32 @@ static void runStalls(double maxStepLimit) {
     if (!ok) fails++;
 }
 
+// The feed stops for a second. If the source then says it paused (flush), the buffer target must stay;
+// if audio just continues, it was a dropout and the target must grow.
+static void runGap(BOOL paused) {
+    AACPlayer *p = [[AACPlayer alloc] initWithSampleRate:44100 channels:2 asc:NULL deviceUID:nil playback:NO];
+    static float in[1024 * 2], out[1024 * 2];
+    size_t owed = 1024 * 10;
+    double before = 0;
+    for (int i = 0; i < 1200; i++) {
+        BOOL gap = i >= 1000 && i < 1086;
+        if (i == 1000) before = p.targetLatencyMs;
+        if (i == 1086 && paused) [p flush];
+        while (!gap && owed >= 1024) { [p pushPCM:in frames:1024]; owed -= 1024; }
+        size_t n = [p testRender:out];
+        if (!gap) owed += n;
+        if (i == 1086) owed += 1024 * 10;
+    }
+    BOOL ok = paused ? p.underruns == 0 && p.targetLatencyMs <= before : p.underruns == 1 && p.targetLatencyMs > before;
+    printf("%s %s: target %.0f -> %.0f ms, underruns %llu\n", ok ? "ok  " : "FAIL", paused ? "pause" : "dropout", before,
+           p.targetLatencyMs, p.underruns);
+    if (!ok) fails++;
+}
+
 int main(void) {
     @autoreleasepool {
+        runGap(YES);
+        runGap(NO);
         runStalls(0.12);
         runSine(1000, 1.05, 0.02);
         runSine(5000, 1.10, 0.03);

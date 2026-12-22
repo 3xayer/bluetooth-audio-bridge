@@ -15,7 +15,7 @@ typedef NS_ENUM(NSInteger, SinkState) {
 @protocol SinkSessionDelegate <NSObject>
 - (void)sinkSessionDidChangeState:(SinkSession *)session;   // always called on the main thread
 @optional
-- (void)sinkSessionDidOpenAVRCP:(SinkSession *)session;     // session.avrcp is ready (main thread)
+- (void)sinkSessionDidChangeAVRCP:(SinkSession *)session;   // session.avrcp opened, or closed (nil) (main thread)
 @end
 @class BABAVRCP;
 
@@ -33,7 +33,7 @@ typedef NS_ENUM(NSInteger, SinkState) {
 @property(readonly) double delayMs;
 @property(readonly) uint64_t underruns, lostPackets;
 @property(readonly, copy) NSString *codecDescription;
-@property(readonly, strong) BABAVRCP *avrcp;   // remote control of the source, nil if it couldn't be opened
+@property(readonly, strong) BABAVRCP *avrcp;   // remote control of the source, nil while it isn't open
 
 - (void)start;
 - (void)stop;   // graceful AVDTP CLOSE, then tear down; ends with state Ended

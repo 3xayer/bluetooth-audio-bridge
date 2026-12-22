@@ -4,6 +4,7 @@
 #import "AVRCP.h"
 #import "MenuViews.h"
 #import "SystemVolume.h"
+#import "MenuTimer.h"
 #import <MediaPlayer/MediaPlayer.h>
 #import "Log.h"
 #import <IOBluetooth/IOBluetooth.h>
@@ -64,7 +65,8 @@ static NSString *const kSBCKey = @"sbcEnabled";
         NSMutableArray *autos = [NSMutableArray array];
         for (IOBluetoothDevice *d in IOBluetoothDevice.pairedDevices)
             if ([d.name rangeOfString:@"Fire TV" options:NSCaseInsensitiveSearch].location != NSNotFound) [autos addObject:d.addressString];
-        if (autos.count == 0 && (self.sourceAddress ?: [self guessSource])) [autos addObject:self.sourceAddress ?: [self guessSource]];
+        NSString *fallback = self.sourceAddress ?: [self guessSource];
+        if (autos.count == 0 && fallback) [autos addObject:fallback];
         [NSUserDefaults.standardUserDefaults setObject:autos forKey:kAutoDevicesKey];
         BABLog(@"Automatic sources: %@", autos);
     }
@@ -75,7 +77,9 @@ static NSString *const kSBCKey = @"sbcEnabled";
                                                            name:NSWorkspaceWillSleepNotification object:nil];
     [self setUpMediaKeys];
     __weak AppDelegate *ws = self;
-    self.macVolume = [[BABSystemVolume alloc] initWithDeviceUID:self.outputUID changeHandler:^(float v) { [ws macVolumeChanged:v]; }];
+    self.macVolume = [[BABSystemVolume alloc] initWithDeviceUID:self.outputUID
+                                                 volumeHandler:^(float v) { [ws macVolumeChanged:v]; }
+                                                 deviceHandler:^{ [ws outputChanged]; }];
     [self connectNow];
 }
 
@@ -113,8 +117,6 @@ static NSString *const kSBCKey = @"sbcEnabled";
 
 - (NSString *)guessSource {
     for (IOBluetoothDevice *d in IOBluetoothDevice.pairedDevices)
-        if ([d.name rangeOfString:@"Fire TV" options:NSCaseInsensitiveSearch].location != NSNotFound) return d.addressString;
-    for (IOBluetoothDevice *d in IOBluetoothDevice.pairedDevices)
         if (d.deviceClassMajor == kBluetoothDeviceClassMajorAudio) return d.addressString;
     return nil;
 }
@@ -140,7 +142,7 @@ static NSString *const kSBCKey = @"sbcEnabled";
     self.sourceAddress = address;
     SinkSession *s = [[SinkSession alloc] initWithAddress:address];
     s.delegate = self;
-    s.outputDeviceUID = self.outputUID;
+    s.outputDeviceUID = self.macVolume.activeDeviceUID;
     s.volume = self.playerVolume;
     self.session = s;
     [s start];
@@ -149,9 +151,9 @@ static NSString *const kSBCKey = @"sbcEnabled";
 
 - (void)scheduleRetry:(NSTimeInterval)delay {
     [self.retryTimer invalidate];
+    __weak AppDelegate *ws = self;
     BABLog(@"Next connection attempt in %.0f s", delay);
-    self.retryTimer = [NSTimer scheduledTimerWithTimeInterval:delay target:self selector:@selector(connectNow)
-                                                     userInfo:nil repeats:NO];
+    self.retryTimer = BABTimer(delay, NO, ^(NSTimer *t) { [ws connectNow]; });
 }
 
 - (void)sinkSessionDidChangeState:(SinkSession *)s {
@@ -205,9 +207,11 @@ static NSString *const kSBCKey = @"sbcEnabled";
 
 #pragma mark - remote control (AVRCP) and media keys
 
-- (void)sinkSessionDidOpenAVRCP:(SinkSession *)s {
+- (void)sinkSessionDidChangeAVRCP:(SinkSession *)s {
+    if (s != self.session) return;
     s.avrcp.delegate = self;
     s.avrcp.volume = self.shownVolume;
+    [self updateNowPlaying];
     [self refreshUI];
 }
 
@@ -243,6 +247,13 @@ static NSString *const kSBCKey = @"sbcEnabled";
     if (!self.usesMacVolume) return;
     [self.volumeView setValue:v];
     self.session.avrcp.volume = v;   // keeps the phone's volume slider in step
+}
+
+// Another output device is in use: picked in the menu, a new system default, or the picked one is gone or back.
+- (void)outputChanged {
+    self.session.outputDeviceUID = self.macVolume.activeDeviceUID;
+    self.session.volume = self.playerVolume;
+    [self.volumeView setValue:self.shownVolume];
 }
 
 // The keyboard's play/pause and track keys go to the "now playing" app, so show the source's title there.
@@ -283,10 +294,6 @@ static NSString *const kSBCKey = @"sbcEnabled";
     [c.nextTrackCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *e) { return [ws sendKey:BABAVRCPKeyNext]; }];
     [c.previousTrackCommand addTargetWithHandler:^MPRemoteCommandHandlerStatus(MPRemoteCommandEvent *e) { return [ws sendKey:BABAVRCPKeyPrevious]; }];
 }
-
-- (void)playPause:(id)sender { [self sendKey:[self toggleKey]]; }
-- (void)nextTrack:(id)sender { [self sendKey:BABAVRCPKeyNext]; }
-- (void)previousTrack:(id)sender { [self sendKey:BABAVRCPKeyPrevious]; }
 
 #pragma mark - UI
 
@@ -350,7 +357,6 @@ static NSString *const kSBCKey = @"sbcEnabled";
     return i;
 }
 
-// Brings the open menu's custom views up to date (connection marks, title, play state).
 // Shows the player card while the source offers remote control, also when that starts or stops
 // with the menu open.
 - (void)syncNowPlayingItem {
@@ -358,9 +364,9 @@ static NSString *const kSBCKey = @"sbcEnabled";
     if (want == (self.nowPlayingItems != nil) || !self.detailLine.menu) return;
     if (want) {
         __weak AppDelegate *ws = self;
-        self.nowPlayingView = [[BABNowPlayingView alloc] initWithPrevious:^{ [ws previousTrack:nil]; }
-                                                                playPause:^{ [ws playPause:nil]; }
-                                                                     next:^{ [ws nextTrack:nil]; }];
+        self.nowPlayingView = [[BABNowPlayingView alloc] initWithPrevious:^{ [ws sendKey:BABAVRCPKeyPrevious]; }
+                                                                playPause:^{ [ws sendKey:[ws toggleKey]]; }
+                                                                     next:^{ [ws sendKey:BABAVRCPKeyNext]; }];
         NSMenuItem *sep = NSMenuItem.separatorItem, *card = [self viewItem:self.nowPlayingView];
         NSInteger at = [self.menu indexOfItem:self.detailLine] + 1;
         [self.menu insertItem:sep atIndex:at];
@@ -384,6 +390,7 @@ static NSString *const kSBCKey = @"sbcEnabled";
     return [self viewItem:r];
 }
 
+// Brings the open menu's custom views up to date (connection marks, title, play state).
 - (void)refreshMenuViews {
     if (self.menuIsOpen) [self syncNowPlayingItem];
     for (BABMenuRow *r in self.liveRows) [r refresh];
@@ -391,12 +398,12 @@ static NSString *const kSBCKey = @"sbcEnabled";
     BOOL connected = s && (s.state == SinkStateReady || s.state == SinkStateStreaming);
     BOOL connecting = (s && !connected && s.state != SinkStateEnded) || (!s && self.retryTimer && self.manualTarget);
     for (BABMenuRow *r in self.connectRows) {
-        BOOL mine = [r.identifier2 isEqualToString:self.target];
+        BOOL mine = [r.address isEqualToString:self.target];
         r.mark = mine && connected ? BABRowMarkCheck : mine && connecting ? BABRowMarkSpinner : BABRowMarkNone;
         r.toolTip = r.mark == BABRowMarkNone ? nil : @"Click again to disconnect";
     }
     for (BABMenuRow *r in self.autoRows)
-        r.mark = [self.autoDevices containsObject:r.identifier2] ? BABRowMarkCheck : BABRowMarkNone;
+        r.mark = [self.autoDevices containsObject:r.address] ? BABRowMarkCheck : BABRowMarkNone;
     BABAVRCP *a = s.avrcp;
     if (self.nowPlayingView) {
         NSString *title = a.title ?: (s.state == SinkStateStreaming ? @"Playing" : @"Not playing");
@@ -450,12 +457,12 @@ static NSString *const kSBCKey = @"sbcEnabled";
     src.delegate = autoMenu.delegate = self;   // menu:willHighlightItem: drives the rows' highlight
     for (IOBluetoothDevice *d in sources) {
         NSString *address = d.addressString, *name = d.name ?: d.addressString;
-        BABMenuRow *c = [[BABMenuRow alloc] initWithTitle:name action:^(BABMenuRow *r) { [ws connectTo:r.identifier2]; }];
-        c.identifier2 = address;
+        BABMenuRow *c = [[BABMenuRow alloc] initWithTitle:name action:^(BABMenuRow *r) { [ws connectTo:r.address]; }];
+        c.address = address;
         [connectRows addObject:c];
         [src addItem:[self viewItem:c]];
-        BABMenuRow *a = [[BABMenuRow alloc] initWithTitle:name action:^(BABMenuRow *r) { [ws toggleAutoDevice:r.identifier2]; }];
-        a.identifier2 = address;
+        BABMenuRow *a = [[BABMenuRow alloc] initWithTitle:name action:^(BABMenuRow *r) { [ws toggleAutoDevice:r.address]; }];
+        a.address = address;
         [autoRows addObject:a];
         [autoMenu addItem:[self viewItem:a]];
     }
@@ -522,8 +529,8 @@ static NSString *const kSBCKey = @"sbcEnabled";
 - (void)menuWillOpen:(NSMenu *)menu {
     if (menu != self.menu) return;
     self.menuIsOpen = YES;
-    self.uiTimer = [NSTimer timerWithTimeInterval:1 target:self selector:@selector(refreshUI) userInfo:nil repeats:YES];
-    [NSRunLoop.mainRunLoop addTimer:self.uiTimer forMode:NSRunLoopCommonModes];
+    __weak AppDelegate *ws = self;
+    self.uiTimer = BABTimer(1, YES, ^(NSTimer *t) { [ws refreshUI]; });
 }
 
 - (void)menuDidClose:(NSMenu *)menu {
@@ -551,7 +558,6 @@ static NSString *const kSBCKey = @"sbcEnabled";
     if (self.session) { [self.session stop]; }   // Ended -> retry in 2 s if it was connected
     else [self connectNow];
 }
-
 
 // Click a device to connect to it; click the connected (or connecting) device again to disconnect.
 - (void)connectTo:(NSString *)address {
@@ -604,10 +610,8 @@ static NSString *const kSBCKey = @"sbcEnabled";
 - (void)pickOutputUID:(NSString *)uid {
     if (uid) [NSUserDefaults.standardUserDefaults setObject:uid forKey:kOutputKey];
     else [NSUserDefaults.standardUserDefaults removeObjectForKey:kOutputKey];
-    self.session.outputDeviceUID = uid;
-    self.macVolume.deviceUID = uid;
-    self.session.volume = self.playerVolume;
     BABLog(@"Output set to %@", uid ?: @"system default");
+    self.macVolume.deviceUID = uid;   // -outputChanged does the rest
 }
 
 - (void)toggleLogin:(id)sender {

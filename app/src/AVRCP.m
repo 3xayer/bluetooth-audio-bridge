@@ -1,5 +1,6 @@
 #import "AVRCP.h"
 #import "Log.h"
+#import "PacedWriter.h"
 #import <CoreBluetooth/CoreBluetooth.h>
 
 // AVCTP: 1-byte header (label, packet type, C/R, IPID) + 2-byte profile ID, then an AV/C frame.
@@ -36,8 +37,7 @@ static size_t avcLength(const uint8_t *p, size_t n) {
     NSInputStream *_in;
     NSOutputStream *_out;
     NSMutableData *_rx, *_fragment;
-    NSMutableArray<NSData *> *_txQueue;
-    BOOL _txWaiting;
+    BABPacedWriter *_tx;
     uint8_t _label;
     int _volumeLabel;   // label of the source's pending VOLUME_CHANGED registration, -1 = none
     BOOL _closed;
@@ -47,7 +47,6 @@ static size_t avcLength(const uint8_t *p, size_t n) {
     if ((self = [super init])) {
         _channel = channel;
         _rx = [NSMutableData data];
-        _txQueue = [NSMutableArray array];
         _volumeLabel = -1;
         _volume = 1.0f;
         _playStatus = BABPlayStatusUnknown;
@@ -56,6 +55,7 @@ static size_t avcLength(const uint8_t *p, size_t n) {
         [_in scheduleInRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
         [_out scheduleInRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
         [_in open]; [_out open];
+        _tx = [[BABPacedWriter alloc] initWithStream:_out];
         BABLog(@"AVRCP channel open");
         [self registerFor:EV_PLAYBACK_STATUS];
         [self registerFor:EV_TRACK_CHANGED];
@@ -67,6 +67,7 @@ static size_t avcLength(const uint8_t *p, size_t n) {
     if (_closed) return;
     _closed = YES;
     _in.delegate = nil; _out.delegate = nil;
+    [_tx close];
     [_in close]; [_out close];
     _in = nil; _out = nil; _channel = nil;
 }
@@ -74,31 +75,13 @@ static size_t avcLength(const uint8_t *p, size_t n) {
 #pragma mark - sending
 
 - (void)sendAVC:(const uint8_t *)avc len:(size_t)n label:(uint8_t)label response:(BOOL)response {
-    if (_closed || !_out) return;
+    if (_closed) return;
     uint8_t b[512];
     if (n + 3 > sizeof b) return;
     b[0] = (uint8_t)(label << 4) | (response ? 0x02 : 0x00);
     b[1] = kPIDAVRCP >> 8; b[2] = kPIDAVRCP & 0xFF;
     memcpy(b + 3, avc, n);
-    [_txQueue addObject:[NSData dataWithBytes:b length:n + 3]];
-    [self drain];
-}
-
-// The channel is a byte stream: messages written back to back reach the source as one L2CAP packet,
-// which it rejects as a single invalid command. So leave a short gap between messages.
-- (void)drain {
-    if (_txWaiting || _txQueue.count == 0 || _closed) return;
-    NSData *m = _txQueue.firstObject;
-    [_txQueue removeObjectAtIndex:0];
-    [_out write:m.bytes maxLength:m.length];
-    _txWaiting = YES;
-    __weak BABAVRCP *ws = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 40 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
-        BABAVRCP *s = ws;
-        if (!s) return;
-        s->_txWaiting = NO;
-        [s drain];
-    });
+    [_tx send:[NSData dataWithBytes:b length:n + 3]];
 }
 
 - (uint8_t)nextLabel { _label = (_label + 1) & 0x0F; return _label; }
@@ -163,7 +146,8 @@ static size_t avcLength(const uint8_t *p, size_t n) {
     if (e & (NSStreamEventErrorOccurred | NSStreamEventEndEncountered)) {
         BABLog(@"AVRCP channel closed");
         [self close];
-        if ([self.delegate respondsToSelector:@selector(avrcpDidClose:)]) [self.delegate avrcpDidClose:self];
+        void (^handler)(void) = self.closeHandler;
+        if (handler) handler();   // may release self
     }
 }
 

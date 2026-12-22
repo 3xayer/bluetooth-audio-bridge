@@ -4,23 +4,29 @@
 #import <CoreAudio/CoreAudio.h>
 
 @implementation BABSystemVolume {
-    void (^_handler)(float);
+    void (^_volumeHandler)(float);
+    void (^_deviceHandler)(void);
     AudioDeviceID _device;
-    AudioObjectPropertyListenerBlock _volumeListener, _defaultListener;
+    AudioObjectPropertyListenerBlock _volumeListener, _devicesListener;
 }
 
 static const AudioObjectPropertyAddress kVirtualVolume = {
     kAudioHardwareServiceDeviceProperty_VirtualMainVolume, kAudioDevicePropertyScopeOutput, kAudioObjectPropertyElementMain};
 static const AudioObjectPropertyAddress kDefaultOutput = {
     kAudioHardwarePropertyDefaultOutputDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
+static const AudioObjectPropertyAddress kDevices = {
+    kAudioHardwarePropertyDevices, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
 
-- (instancetype)initWithDeviceUID:(NSString *)uid changeHandler:(void (^)(float))handler {
+- (instancetype)initWithDeviceUID:(NSString *)uid
+                    volumeHandler:(void (^)(float))volumeHandler deviceHandler:(void (^)(void))deviceHandler {
     if ((self = [super init])) {
-        _handler = [handler copy];
+        _volumeHandler = [volumeHandler copy];
+        _deviceHandler = [deviceHandler copy];
         __weak BABSystemVolume *ws = self;
         _volumeListener = ^(UInt32 n, const AudioObjectPropertyAddress *a) { [ws notify]; };
-        _defaultListener = ^(UInt32 n, const AudioObjectPropertyAddress *a) { [ws attach]; [ws notify]; };
-        AudioObjectAddPropertyListenerBlock(kAudioObjectSystemObject, &kDefaultOutput, dispatch_get_main_queue(), _defaultListener);
+        _devicesListener = ^(UInt32 n, const AudioObjectPropertyAddress *a) { [ws update]; };
+        AudioObjectAddPropertyListenerBlock(kAudioObjectSystemObject, &kDefaultOutput, dispatch_get_main_queue(), _devicesListener);
+        AudioObjectAddPropertyListenerBlock(kAudioObjectSystemObject, &kDevices, dispatch_get_main_queue(), _devicesListener);
         _deviceUID = [uid copy];
         [self attach];
     }
@@ -29,12 +35,23 @@ static const AudioObjectPropertyAddress kDefaultOutput = {
 
 - (void)dealloc {
     [self detach];
-    AudioObjectRemovePropertyListenerBlock(kAudioObjectSystemObject, &kDefaultOutput, dispatch_get_main_queue(), _defaultListener);
+    AudioObjectRemovePropertyListenerBlock(kAudioObjectSystemObject, &kDefaultOutput, dispatch_get_main_queue(), _devicesListener);
+    AudioObjectRemovePropertyListenerBlock(kAudioObjectSystemObject, &kDevices, dispatch_get_main_queue(), _devicesListener);
 }
 
 - (void)setDeviceUID:(NSString *)uid {
     _deviceUID = [uid copy];
+    [self update];
+}
+
+// The chosen device, the system default or the list of devices changed.
+- (void)update {
+    AudioDeviceID device = _device;
+    NSString *active = _activeDeviceUID;
     [self attach];
+    if (_device == device && (active == _activeDeviceUID || [active isEqual:_activeDeviceUID])) return;
+    if (_deviceUID && !_activeDeviceUID) BABLog(@"Output %@ is gone: using the system default until it's back", _deviceUID);
+    if (_deviceHandler) _deviceHandler();
     [self notify];
 }
 
@@ -45,7 +62,10 @@ static const AudioObjectPropertyAddress kDefaultOutput = {
         CFStringRef u = (__bridge CFStringRef)_deviceUID;
         AudioObjectPropertyAddress a = {kAudioHardwarePropertyTranslateUIDToDevice, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
         AudioObjectGetPropertyData(kAudioObjectSystemObject, &a, sizeof u, &u, &sz, &dev);
-    } else {
+    }
+    _activeDeviceUID = dev == kAudioObjectUnknown ? nil : _deviceUID;
+    if (dev == kAudioObjectUnknown) {
+        sz = sizeof dev;
         AudioObjectGetPropertyData(kAudioObjectSystemObject, &kDefaultOutput, 0, NULL, &sz, &dev);
     }
     return dev;
@@ -82,7 +102,7 @@ static const AudioObjectPropertyAddress kDefaultOutput = {
 
 - (void)notify {
     float v = self.volume;
-    if (_handler && !isnan(v)) _handler(v);
+    if (_volumeHandler && !isnan(v)) _volumeHandler(v);
 }
 
 - (BOOL)settable {

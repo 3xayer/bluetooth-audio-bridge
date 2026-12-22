@@ -27,7 +27,11 @@ typedef struct {
     int _channels, _rate;
     float *_ring;              // interleaved float samples
     size_t _ringCap, _ringRead, _ringFill;   // in samples (frames * channels)
-    os_unfair_lock _lock;
+    NSString *_deviceUID;
+    os_unfair_lock _lock;        // ring buffer and jitter buffer state
+    os_unfair_lock _queueLock;   // _queue itself (paused, resumed, stopped from different threads); never taken by its callback
+    uint64_t _lastPushNs;
+    BOOL _underrunPending, _raisePending;   // ran dry; counted once audio continues (a paused source isn't a dropout)
     BOOL _prebuffering;
     double _sumSq; uint64_t _sumN;
     double _smoothedFillMs, _readFrac, _deviceLatencyMs;
@@ -72,7 +76,9 @@ static double deviceLatencyMs(NSString *uid);
     _rate = sampleRate; _channels = channels;
     _volume = 1.0f;
     _targetLatencyMs = 200; _minTargetMs = 120; _maxTargetMs = 300; _maxLatencyMs = 1000; _playbackRatio = 1.0;
-    _lock = OS_UNFAIR_LOCK_INIT;
+    _lock = _queueLock = OS_UNFAIR_LOCK_INIT;
+    _deviceUID = [deviceUID copy];
+    _lastPushNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     _ringCap = (size_t)sampleRate * channels * 2;   // 2 s
     _ring = calloc(_ringCap, sizeof(float));
     _prebuffering = YES;
@@ -119,7 +125,7 @@ static double deviceLatencyMs(NSString *uid);
             [self fill:buf];
             AudioQueueEnqueueBuffer(_queue, buf, 0, NULL);
         }
-        _deviceLatencyMs = deviceLatencyMs(deviceUID);
+        [self refreshDeviceLatency];
         BABLog(@"Output device latency %.1f ms", _deviceLatencyMs);
         st = AudioQueueStart(_queue, NULL);
         BABLog(@"Audio output started (status %d), target buffer %.0f ms", (int)st, _targetLatencyMs);
@@ -148,9 +154,8 @@ static OSStatus inputProc(AudioConverterRef c, UInt32 *ioNum, AudioBufferList *i
     UInt32 frames = 1024;
     AudioBufferList abl = {1, {{(UInt32)_channels, (UInt32)(frames * 4 * _channels), pcm}}};
     OSStatus st = AudioConverterFillComplexBuffer(_conv, inputProc, &p, &frames, &abl, NULL);
-    if (st != noErr && st != 1) { _decodeErrors++; return NO; }
+    if (st != noErr && st != 1) { return NO; }
     if (frames == 0) return YES;   // decoder priming
-    _framesDecoded++;
     [self pushPCM:pcm frames:frames];
     return YES;
 }
@@ -160,9 +165,16 @@ static OSStatus inputProc(AudioConverterRef c, UInt32 *ioNum, AudioBufferList *i
     double sq = 0;
     for (size_t i = 0; i < n; i++) sq += pcm[i] * pcm[i];
     os_unfair_lock_lock(&_lock);
+    _lastPushNs = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (_underrunPending) {
+        _underruns++;
+        // Adaptive jitter buffer: every underrun buys more headroom (delay reports keep A/V sync).
+        if (_raisePending) _targetLatencyMs = fmin(_maxTargetMs, _targetLatencyMs + 40);
+        _underrunPending = _raisePending = NO;
+    }
     _sumSq += sq; _sumN += n;
     for (size_t i = 0; i < n; i++) {
-        if (_ringFill == _ringCap) { _ringRead = (_ringRead + 1) % _ringCap; _ringFill--; _droppedSamples++; }
+        if (_ringFill == _ringCap) { _ringRead = (_ringRead + 1) % _ringCap; _ringFill--; }
         _ring[(_ringRead + _ringFill) % _ringCap] = pcm[i];
         _ringFill++;
     }
@@ -173,15 +185,40 @@ static OSStatus inputProc(AudioConverterRef c, UInt32 *ioNum, AudioBufferList *i
     if (_ringFill > maxFill) {
         size_t drop = _ringFill - target;
         drop -= drop % _channels;
-        _ringRead = (_ringRead + drop) % _ringCap; _ringFill -= drop; _droppedSamples += drop;
+        _ringRead = (_ringRead + drop) % _ringCap; _ringFill -= drop;
         _smoothedFillMs = _targetLatencyMs;
     }
     os_unfair_lock_unlock(&_lock);
+    if (_outputPaused) [self resumeOutput];
+}
+
+- (void)pauseIfIdleFor:(double)seconds {
+    os_unfair_lock_lock(&_queueLock);
+    os_unfair_lock_lock(&_lock);
+    BOOL idle = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - _lastPushNs > seconds * NSEC_PER_SEC;
+    os_unfair_lock_unlock(&_lock);
+    if (_queue && idle && !_outputPaused) {
+        [self flush];
+        _outputPaused = YES;
+        AudioQueuePause(_queue);
+        BABLog(@"No audio for %.0f s: output paused", seconds);
+    }
+    os_unfair_lock_unlock(&_queueLock);
+}
+
+- (void)resumeOutput {
+    os_unfair_lock_lock(&_queueLock);
+    if (_queue && _outputPaused) {
+        OSStatus st = AudioQueueStart(_queue, NULL);
+        BABLog(@"Output resumed (status %d)", (int)st);
+    }
+    _outputPaused = NO;
+    os_unfair_lock_unlock(&_queueLock);
 }
 
 // Pulls one queue buffer from the ring. While playing, the read speed is nudged by up to ±1%
 // (4-point cubic Hermite interpolation) so the buffer level converges to the target: this absorbs
-// bursts and the clock difference between the Fire TV and this Mac without dropping audio.
+// bursts and the clock difference between the source and this Mac without dropping audio.
 static inline float hermite(float xm1, float x0, float x1, float x2, float t) {
     float c1 = 0.5f * (x1 - xm1);
     float c2 = xm1 - 2.5f * x0 + 2.0f * x1 - 0.5f * x2;
@@ -225,7 +262,6 @@ static inline float hermite(float xm1, float x0, float x1, float x2, float t) {
         size_t skip = availFrames - targetFrames;
         _ringRead = (_ringRead + skip * ch) % _ringCap;
         _ringFill -= skip * ch;
-        _droppedSamples += skip * ch;
         _catchUps++;
         availFrames = targetFrames;
         fillMs = _smoothedFillMs = _targetLatencyMs;
@@ -261,12 +297,10 @@ static inline float hermite(float xm1, float x0, float x1, float x2, float t) {
         _ringRead = (_ringRead + consumed * ch) % _ringCap;
         _ringFill -= consumed * ch;
         if (written < wantFrames || runningOut) {
-            _underruns++; _prebuffering = YES; _callbacksSinceUnderrun = 0;
+            _underrunPending = _prebuffering = YES; _callbacksSinceUnderrun = 0;
             fadeOut = YES;
-            // Adaptive jitter buffer: every underrun buys more headroom (delay reports keep A/V sync).
-            // The first 3 s of a stream are exempt: sources start with an irregular burst.
-            if (_callbacksSinceStart > (uint64_t)(3.0 * _rate / kQueueBufferFrames))
-                _targetLatencyMs = fmin(_maxTargetMs, _targetLatencyMs + 40);
+            // The first 3 s of a stream don't raise the target: sources start with an irregular burst.
+            _raisePending = _callbacksSinceStart > (uint64_t)(3.0 * _rate / kQueueBufferFrames);
         } else if (++_callbacksSinceUnderrun % (uint64_t)(5.0 * _rate / kQueueBufferFrames) == 0) {
             _targetLatencyMs = fmax(_minTargetMs, _targetLatencyMs - 10);   // 5 s clean: shrink
         }
@@ -296,11 +330,6 @@ static inline float hermite(float xm1, float x0, float x1, float x2, float t) {
 }
 
 #ifdef BAB_TESTS
-- (void)testPushPCM:(const float *)pcm frames:(size_t)frames {
-    os_unfair_lock_lock(&_lock);
-    for (size_t i = 0; i < frames * _channels; i++) { _ring[(_ringRead + _ringFill) % _ringCap] = pcm[i]; _ringFill++; }
-    os_unfair_lock_unlock(&_lock);
-}
 - (size_t)testRender:(float *)out {
     [self render:out];
     return kQueueBufferFrames;
@@ -310,6 +339,7 @@ static inline float hermite(float xm1, float x0, float x1, float x2, float t) {
 - (void)flush {
     os_unfair_lock_lock(&_lock);
     _ringRead = 0; _ringFill = 0; _readFrac = 0; _prebuffering = YES; _callbacksSinceStart = 0;
+    _underrunPending = _raisePending = NO;
     memset(_prev, 0, sizeof _prev);
     os_unfair_lock_unlock(&_lock);
 }
@@ -322,6 +352,8 @@ static inline float hermite(float xm1, float x0, float x1, float x2, float t) {
     double decoder = _decoderDelayFrames * 1000.0 / _rate;
     return buffer + queue + decoder + _deviceLatencyMs;
 }
+
+- (void)refreshDeviceLatency { _deviceLatencyMs = deviceLatencyMs(_deviceUID); }
 
 static double deviceLatencyMs(NSString *uid) {
     AudioDeviceID dev = kAudioObjectUnknown;
@@ -382,11 +414,15 @@ static void queueCallback(void *ud, AudioQueueRef q, AudioQueueBufferRef buf) {
 
 - (void)setVolume:(float)volume {
     _volume = volume;
+    os_unfair_lock_lock(&_queueLock);
     if (_queue) AudioQueueSetParameter(_queue, kAudioQueueParam_Volume, volume);
+    os_unfair_lock_unlock(&_queueLock);
 }
 
 - (void)stop {
+    os_unfair_lock_lock(&_queueLock);
     if (_queue) { AudioQueueStop(_queue, true); AudioQueueDispose(_queue, true); _queue = NULL; }
+    os_unfair_lock_unlock(&_queueLock);
     if (_conv) { AudioConverterDispose(_conv); _conv = NULL; }
 }
 

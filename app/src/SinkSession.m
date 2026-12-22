@@ -3,9 +3,12 @@
 #import "Log.h"
 #import "AVRCP.h"
 #import "LinkPriority.h"
+#import "PacedWriter.h"
+#import "MenuTimer.h"
 #include "latm.h"
 #include "oi_codec_sbc.h"
 #include "avdtp_frame.h"
+#include "sbc_frame.h"
 #import <IOBluetooth/IOBluetooth.h>
 #import <CoreBluetooth/CoreBluetooth.h>
 #include <spawn.h>
@@ -36,32 +39,6 @@ enum { MSG_CMD = 0, MSG_GEN_REJECT = 1, MSG_ACCEPT = 2, MSG_REJECT = 3 };
 static const uint8_t kLocalSEID = 1;
 static const uint8_t kCodecSBC = 0x00, kCodecAAC = 0x02;
 
-// SBC frame length from its header (A2DP spec 12.9); -1 if this isn't a frame header.
-static int sbcFrameLength(const uint8_t *f, size_t n) {
-    if (n < 3 || f[0] != 0x9C) return -1;
-    int blocks = 4 * (((f[1] >> 4) & 3) + 1), mode = (f[1] >> 2) & 3, subbands = (f[1] & 1) ? 8 : 4, bitpool = f[2];
-    int ch = mode == 0 ? 1 : 2;
-    int bits = mode < 2 ? blocks * ch * bitpool : (mode == 3 ? subbands : 0) + blocks * bitpool;
-    return 4 + (4 * subbands * ch) / 8 + (bits + 7) / 8;
-}
-
-// Length of one SBC media payload (1-byte header + frames): 0 ok, -2 incomplete, -1 invalid.
-// The media socket is a byte stream, so this is what separates merged packets.
-static int sbcPayloadLength(const uint8_t *p, size_t n, size_t *len) {
-    if (n < 4) return -2;
-    int frames = p[0] & 0x0F;
-    if (frames == 0 || (p[0] & 0x80)) return -1;   // fragmented frames aren't used at A2DP packet sizes
-    size_t off = 1;
-    for (int i = 0; i < frames; i++) {
-        if (n - off < 3) return -2;
-        int fl = sbcFrameLength(p + off, n - off);
-        if (fl < 0) return -1;
-        off += (size_t)fl;
-        if (off > n) return -2;
-    }
-    *len = off;
-    return 0;
-}
 // What we tell a source that asks about our endpoint: audio sink, AAC LC 44.1/48 kHz stereo + delay reporting.
 static const uint8_t kSinkCaps[] = {0x01, 0x00, 0x07, 0x08, 0x00, 0x02, 0x80, 0x01, 0x8C, 0x84, 0xE2, 0x00, 0x08, 0x00};
 
@@ -90,6 +67,7 @@ static void collectFrame(const uint8_t *f, size_t n, void *ctx) {
 @property(readwrite) uint64_t underruns, lostPackets;
 @property(readwrite, copy) NSString *codecDescription;
 @property(readwrite, strong) BABAVRCP *avrcp;
+@property(atomic, copy) NSString *playerDeviceUID;   // outputDeviceUID, for the media thread
 @property(atomic, strong) AACPlayer *player;   // shared by the media thread and the main thread
 @end
 
@@ -99,9 +77,11 @@ static void collectFrame(const uint8_t *f, size_t n, void *ctx) {
     CBL2CAPChannel *_sigCh;
     NSInputStream *_in;
     NSOutputStream *_out;
+    BABPacedWriter *_tx;
     uint8_t _label, _remoteSEID;
     NSMutableArray<NSNumber *> *_pendingSEIDs;
     BOOL _configured, _openSent, _opened, _ending;
+    BOOL _delayReporting;           // the chosen endpoint takes delay reports
     pid_t _helperPID;
     NSString *_sockPath;
     int _mediaFD;
@@ -110,6 +90,7 @@ static void collectFrame(const uint8_t *f, size_t n, void *ctx) {
     id<NSObject> _activity;   // keeps App Nap / timer coalescing away while connected
     int _ticks;
     double _reportedDelayMs;
+    int _delayRejects;
     double _lastTickTime;
     // media thread state
     LatmState _latm;
@@ -117,11 +98,12 @@ static void collectFrame(const uint8_t *f, size_t n, void *ctx) {
     int _sampleRate;                // configured rate (SBC; AAC takes it from the stream)
     int _sbcSEID;                   // remote SBC endpoint seen while looking for AAC (0 = none)
     uint8_t _sbcCaps[4];
+    BOOL _sbcDelayReporting;
     BOOL _aac48k;                   // the AAC endpoint offers 48 kHz
     OI_CODEC_SBC_DECODER_CONTEXT _sbcContext;
     uint32_t _sbcData[CODEC_DATA_WORDS(2, SBC_CODEC_FAST_FILTER_BUFFERS)];
     volatile BOOL _playerNeedsRestart;
-    uint64_t _mediaBytes, _lastBytes, _mediaPackets;
+    uint64_t _mediaBytes, _lastBytes;
 }
 
 - (instancetype)initWithAddress:(NSString *)address {
@@ -147,7 +129,9 @@ static void collectFrame(const uint8_t *f, size_t n, void *ctx) {
 }
 
 - (void)setOutputDeviceUID:(NSString *)uid {
+    if (uid == _outputDeviceUID || [uid isEqualToString:_outputDeviceUID]) return;
     _outputDeviceUID = [uid copy];
+    self.playerDeviceUID = uid;
     _playerNeedsRestart = YES;   // picked up by the media thread before the next frame
 }
 
@@ -160,9 +144,9 @@ static void collectFrame(const uint8_t *f, size_t n, void *ctx) {
     if (!_peer) { [self endWithReason:@"Bluetooth peer unavailable"]; return; }
     self.state = SinkStateConnecting;
     __weak SinkSession *ws = self;
-    _connectTimeout = [NSTimer scheduledTimerWithTimeInterval:25 repeats:NO block:^(NSTimer *t) {
+    _connectTimeout = BABTimer(25, NO, ^(NSTimer *t) {
         if (ws.state == SinkStateConnecting) [ws endWithReason:@"Timed out connecting"];
-    }];
+    });
     BABLog(@"Connecting to %@ (%@), link up=%d", _dev.name, self.address, _dev.isConnected);
     if (_dev.isConnected) {
         [self openSignaling];
@@ -205,14 +189,13 @@ static const int kMaxSignalingAttempts = 5;
     [_signalingRetry invalidate];
     _signalingRetry = nil;
     if (_signalingAttempts < kMaxSignalingAttempts)
-        _signalingRetry = [NSTimer scheduledTimerWithTimeInterval:3 repeats:NO block:^(NSTimer *t) { [ws openSignaling]; }];
+        _signalingRetry = BABTimer(3, NO, ^(NSTimer *t) { [ws openSignaling]; });
 }
 
 - (void)stop {
     if (_ending || self.state == SinkStateEnded) return;
     if (_opened && _out) {
-        uint8_t s = (uint8_t)(_remoteSEID << 2);
-        [self cmd:AV_CLOSE payload:&s len:1];
+        [self sendForStream:AV_CLOSE];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 300 * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
             [self endWithReason:@"Stopped"];
         });
@@ -232,8 +215,9 @@ static const int kMaxSignalingAttempts = 5;
     [_connectTimeout invalidate]; _connectTimeout = nil;
     [_signalingRetry invalidate]; _signalingRetry = nil;
     _in.delegate = nil; _out.delegate = nil;
+    [_tx close];
     [_in close]; [_out close];
-    _in = nil; _out = nil; _sigCh = nil;
+    _in = nil; _out = nil; _tx = nil; _sigCh = nil;
     [_peer setConnectL2CAPCallback:^(CBL2CAPChannel *ch, long code) {}];
     if (_helperPID > 0) {
         pid_t helper = _helperPID;
@@ -242,7 +226,7 @@ static const int kMaxSignalingAttempts = 5;
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ waitpid(helper, NULL, 0); });
     }
     if (_sockPath) unlink(_sockPath.fileSystemRepresentation);
-    if (_mediaFD >= 0) shutdown(_mediaFD, SHUT_RDWR);   // media thread closes it and stops the player
+    if (_mediaFD >= 0) shutdown(_mediaFD, SHUT_RDWR);   // ends the media thread, which stops the player
     if (_activity) { [NSProcessInfo.processInfo endActivity:_activity]; _activity = nil; }
     self.state = SinkStateEnded;
 }
@@ -264,6 +248,7 @@ static const int kMaxSignalingAttempts = 5;
     [_in scheduleInRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
     [_out scheduleInRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
     [_in open]; [_out open];
+    _tx = [[BABPacedWriter alloc] initWithStream:_out];
     BABLog(@"Signaling channel open");
     [self cmd:AV_DISCOVER payload:NULL len:0];
     // Take the remote-control channel before the source opens one to macOS (which would keep it).
@@ -275,7 +260,13 @@ static const int kMaxSignalingAttempts = 5;
     if (_ending || self.avrcp) return;
     BABAVRCP *a = [[BABAVRCP alloc] initWithChannel:ch];
     self.avrcp = a;
-    if ([self.delegate respondsToSelector:@selector(sinkSessionDidOpenAVRCP:)]) [self.delegate sinkSessionDidOpenAVRCP:self];
+    __weak SinkSession *ws = self;
+    a.closeHandler = ^{ ws.avrcp = nil; [ws avrcpChanged]; };
+    [self avrcpChanged];
+}
+
+- (void)avrcpChanged {
+    if (!_ending && [self.delegate respondsToSelector:@selector(sinkSessionDidChangeAVRCP:)]) [self.delegate sinkSessionDidChangeAVRCP:self];
 }
 
 - (void)stream:(NSStream *)s handleEvent:(NSStreamEvent)e {
@@ -300,7 +291,7 @@ static const int kMaxSignalingAttempts = 5;
     b[0] = (uint8_t)(lbl << 4) | type;
     b[1] = sig;
     if (n) memcpy(b + 2, p, n);
-    [_out write:b maxLength:n + 2];
+    [_tx send:[NSData dataWithBytes:b length:n + 2]];
     BABLog(@"TX %@ %@: %@", sigName(sig), type == MSG_CMD ? @"cmd" : type == MSG_ACCEPT ? @"accept" : @"reject", hexs(b, n + 2));
 }
 
@@ -318,7 +309,15 @@ static const int kMaxSignalingAttempts = 5;
     size_t pl = n - 2;
     if (type == MSG_CMD) { [self remoteCommand:sig label:lbl payload:p len:pl]; return; }
     if (type != MSG_ACCEPT) {
-        if (sig == AV_DELAY_REPORT && _configured && !_openSent) { [self sendOpen]; return; }
+        if (sig == AV_DELAY_REPORT) {
+            _reportedDelayMs = -1000;   // didn't get through: report again, but don't insist
+            if (++_delayRejects >= 3) _delayReporting = NO;
+            if (_configured && !_openSent) [self sendOpen];
+            return;
+        }
+        // Sources older than AVDTP 1.3 only know GET_CAPABILITIES.
+        if (sig == AV_GET_ALL_CAP) { [self sendForStream:AV_GET_CAP]; return; }
+        if (sig == AV_GET_CAP) { [self queryNextEndpoint]; return; }
         if (sig == AV_SET_CONF || sig == AV_OPEN || sig == AV_DISCOVER)
             [self endWithReason:[NSString stringWithFormat:@"Device rejected %@", sigName(sig)]];
         return;
@@ -333,21 +332,24 @@ static const int kMaxSignalingAttempts = 5;
         [self queryNextEndpoint];
         break;
     case AV_GET_CAP: case AV_GET_ALL_CAP: {
-        BOOL aac = NO;
+        BOOL aac = NO, sbc = NO, delayReporting = NO;
         for (size_t i = 0; i + 1 < pl && i + 2 + p[i + 1] <= pl; i += 2 + p[i + 1]) {
+            if (p[i] == 8) delayReporting = YES;
             if (p[i] != 7 || p[i + 1] < 2) continue;   // media codec capability
             if (p[i + 3] == kCodecAAC) { aac = YES; _aac48k = p[i + 1] >= 5 && (p[i + 6] & 0x80); }
-            if (p[i + 3] == kCodecSBC && p[i + 1] >= 6 && !_sbcSEID) { _sbcSEID = _remoteSEID; memcpy(_sbcCaps, p + i + 4, 4); }
+            if (p[i + 3] == kCodecSBC && p[i + 1] >= 6 && !_sbcSEID) { sbc = YES; _sbcSEID = _remoteSEID; memcpy(_sbcCaps, p + i + 4, 4); }
         }
+        if (sbc) _sbcDelayReporting = delayReporting;
         if (_configured) break;
         // Diagnostics: `defaults write local.bluetooth-audio-bridge sbcForce -bool YES` skips AAC (with sbcEnabled).
-        if (aac && ![NSUserDefaults.standardUserDefaults boolForKey:@"sbcForce"]) [self configureAAC];
+        if (aac && ![NSUserDefaults.standardUserDefaults boolForKey:@"sbcForce"]) { _delayReporting = delayReporting; [self configureAAC]; }
         else [self queryNextEndpoint];
         break;
     }
     case AV_SET_CONF:
         _configured = YES;
-        [self sendDelayReport:200.0];   // initial estimate; OPEN follows its response
+        if (_delayReporting) [self sendDelayReport:200.0];   // initial estimate; OPEN follows its response
+        else [self sendOpen];
         break;
     case AV_DELAY_REPORT:
         if (!_openSent) [self sendOpen];
@@ -368,8 +370,13 @@ static const int kMaxSignalingAttempts = 5;
     }
     _remoteSEID = _pendingSEIDs.firstObject.unsignedCharValue;
     [_pendingSEIDs removeObjectAtIndex:0];
+    [self sendForStream:AV_GET_ALL_CAP];
+}
+
+// Commands whose only parameter is the remote endpoint.
+- (void)sendForStream:(uint8_t)sig {
     uint8_t s = (uint8_t)(_remoteSEID << 2);
-    [self cmd:AV_GET_ALL_CAP payload:&s len:1];
+    [self cmd:sig payload:&s len:1];
 }
 
 // 48 kHz when the source offers it: frames are shorter, so ~9% more bit rate fits the 672-byte packets,
@@ -389,17 +396,18 @@ static const int kMaxSignalingAttempts = 5;
                       0x80,                       // MPEG-2 AAC LC
                       r48 ? 0x00 : 0x01, r48 ? 0x84 : 0x04,   // 48 or 44.1 kHz, stereo
                       (uint8_t)(bps >> 16 & 0x7F), (uint8_t)(bps >> 8), (uint8_t)bps,   // CBR, bit rate
-                      0x08, 0x00};                // delay reporting
+                      0x08, 0x00};                // delay reporting (last, left out if not offered)
     _codec = kCodecAAC;
     _sampleRate = r48 ? 48000 : 44100;
     self.codecDescription = r48 ? @"AAC 48 kHz" : @"AAC 44.1 kHz";
     BABLog(@"Requesting AAC %d Hz at %u kbit/s", _sampleRate, bps / 1000);
-    [self cmd:AV_SET_CONF payload:conf len:sizeof conf];
+    [self cmd:AV_SET_CONF payload:conf len:sizeof conf - (_delayReporting ? 0 : 2)];
 }
 
 // Fallback for sources without AAC (only when turned on): the best SBC the source allows.
 - (void)configureSBC {
     _remoteSEID = (uint8_t)_sbcSEID;
+    _delayReporting = _sbcDelayReporting;
     const uint8_t *c = _sbcCaps;
     BOOL r48 = [self use48k:(c[0] & 0x10) != 0];
     uint8_t freq = r48 ? 0x10 : 0x20;
@@ -418,13 +426,12 @@ static const int kMaxSignalingAttempts = 5;
     self.codecDescription = [NSString stringWithFormat:@"SBC %s kHz", r48 ? "48" : "44.1"];
     OI_CODEC_SBC_DecoderReset(&_sbcContext, _sbcData, sizeof _sbcData, 2, 2, FALSE);
     BABLog(@"Requesting SBC %d Hz, bitpool %d-%d (source offers %02x %02x %02x %02x)", _sampleRate, minBP, maxBP, c[0], c[1], c[2], c[3]);
-    [self cmd:AV_SET_CONF payload:conf len:sizeof conf];
+    [self cmd:AV_SET_CONF payload:conf len:sizeof conf - (_delayReporting ? 0 : 2)];
 }
 
 - (void)sendOpen {
     _openSent = YES;
-    uint8_t s = (uint8_t)(_remoteSEID << 2);
-    [self cmd:AV_OPEN payload:&s len:1];
+    [self sendForStream:AV_OPEN];
 }
 
 - (void)sendDelayReport:(double)ms {
@@ -479,8 +486,8 @@ static const int kMaxSignalingAttempts = 5;
     int lfd = socket(AF_UNIX, SOCK_STREAM, 0);
     struct sockaddr_un a = {.sun_family = AF_UNIX};
     strlcpy(a.sun_path, _sockPath.fileSystemRepresentation, sizeof a.sun_path);
-    if (bind(lfd, (struct sockaddr *)&a, sizeof a) || listen(lfd, 1)) {
-        close(lfd);
+    if (lfd < 0 || bind(lfd, (struct sockaddr *)&a, sizeof a) || listen(lfd, 1)) {
+        if (lfd >= 0) close(lfd);
         [self endWithReason:@"Could not create helper socket"];
         return;
     }
@@ -529,8 +536,8 @@ static const int kMaxSignalingAttempts = 5;
     BABLog(@"Audio channel open; ready for audio");
     NSUUID *peerID = [(id)_peer respondsToSelector:@selector(identifier)] ? [(CBPeer *)_peer identifier] : nil;
     [BABLinkPriority.shared enableForPeer:peerID];
-    _tick =[NSTimer scheduledTimerWithTimeInterval:1 target:self selector:@selector(tick) userInfo:nil repeats:YES];
-    [NSRunLoop.mainRunLoop addTimer:_tick forMode:NSRunLoopCommonModes];
+    __weak SinkSession *ws = self;
+    _tick = BABTimer(1, YES, ^(NSTimer *t) { [ws tick]; });
     NSThread *t = [[NSThread alloc] initWithTarget:self selector:@selector(mediaLoop) object:nil];
     t.qualityOfService = NSQualityOfServiceUserInteractive;
     t.name = @"bab.media";
@@ -563,7 +570,6 @@ static const int kMaxSignalingAttempts = 5;
             uint16_t seq = (uint16_t)(b[2] << 8 | b[3]);
             if (lastSeq >= 0 && seq != (uint16_t)(lastSeq + 1)) self.lostPackets += (uint16_t)(seq - lastSeq - 1);
             lastSeq = seq;
-            _mediaPackets++;
             if (_codec == kCodecSBC) [self playSBC:b + off len:used];
             else [self playLATM:b + off len:used];
             pos += off + used;
@@ -573,26 +579,28 @@ static const int kMaxSignalingAttempts = 5;
         if (have == kBuf) have = 0;
     }
     free(buf);
-    close(fd);
     [self.player stop];
     self.player = nil;
     dispatch_async(dispatch_get_main_queue(), ^{
+        self->_mediaFD = -1;   // closed here, where it's also shut down: the number may be reused right away
+        close(fd);
         if (!self->_ending) [self endWithReason:@"Audio channel closed"];
     });
 }
 
 // The player for the current stream, (re)created on the first frame or after an output change.
 - (AACPlayer *)playerWithRate:(int)rate channels:(int)channels asc:(const uint8_t *)asc {
+    if (rate <= 0 || channels < 1 || channels > 8) return nil;
     AACPlayer *player = self.player;
     if (_playerNeedsRestart && player) { [player stop]; player = nil; self.player = nil; }
     if (!player) {
         _playerNeedsRestart = NO;
         player = [[AACPlayer alloc] initWithSampleRate:rate channels:channels asc:asc
-                                             deviceUID:self.outputDeviceUID playback:YES];
+                                             deviceUID:self.playerDeviceUID playback:YES];
         if (!player) return nil;
         player.volume = self.volume;
         self.player = player;
-        BABLog(@"Playing %@ %d Hz %d ch on %@", asc ? @"AAC" : @"SBC", rate, channels, self.outputDeviceUID ?: @"default output");
+        BABLog(@"Playing %@ %d Hz %d ch on %@", asc ? @"AAC" : @"SBC", rate, channels, self.playerDeviceUID ?: @"default output");
     }
     if (self.state == SinkStateReady)   // audio without a START we parsed (e.g. merged signaling message)
         dispatch_async(dispatch_get_main_queue(), ^{ if (!self->_ending) self.state = SinkStateStreaming; });
@@ -618,16 +626,14 @@ static const int kMaxSignalingAttempts = 5;
         uint32_t outBytes = sizeof pcm;
         OI_STATUS st = OI_CODEC_SBC_DecodeFrame(&_sbcContext, &data, &bytes, pcm, &outBytes);
         if (st != OI_OK) { BABLog(@"SBC decode error %d", (int)st); break; }
-        int ch = _sbcContext.common.frameInfo.nrof_channels;
-        size_t frames = outBytes / sizeof(int16_t) / (size_t)ch;
-        for (size_t i = 0; i < frames; i++) {
-            float l = pcm[i * ch] / 32768.0f;
-            out[2 * i] = l;
-            out[2 * i + 1] = ch == 2 ? pcm[i * ch + 1] / 32768.0f : l;
-        }
-        [player pushPCM:out frames:frames];
+        size_t samples = outBytes / sizeof(int16_t);   // always stereo: the decoder doubles mono
+        for (size_t i = 0; i < samples; i++) out[i] = pcm[i] / 32768.0f;
+        [player pushPCM:out frames:samples / 2];
     }
 }
+
+// With the source paused, stop the output too: even playing silence keeps the Mac from idle sleep.
+static const double kIdlePauseSeconds = 5;
 
 - (void)tick {
     uint64_t bytes = _mediaBytes;
@@ -635,6 +641,7 @@ static const int kMaxSignalingAttempts = 5;
     _lastBytes = bytes;
     AACPlayer *p = self.player;
     if (p) {
+        [p pauseIfIdleFor:kIdlePauseSeconds];
         self.delayMs = p.estimatedOutputDelayMs;
         self.underruns = p.underruns;
     }
@@ -651,7 +658,8 @@ static const int kMaxSignalingAttempts = 5;
         NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
         BOOL fixed = [defaults objectForKey:@"delayReportMs"] != nil;
         double wanted = fixed ? [defaults doubleForKey:@"delayReportMs"] : self.delayMs;
-        if (p && self.state == SinkStateStreaming && fabs(wanted - _reportedDelayMs) >= (fixed ? 1 : 25))
+        if (self.state == SinkStateStreaming) [p refreshDeviceLatency];   // the system default output may have changed
+        if (p && _delayReporting && self.state == SinkStateStreaming && fabs(wanted - _reportedDelayMs) >= (fixed ? 1 : 25))
             [self sendDelayReport:wanted];
         if (self.state == SinkStateStreaming)
             BABLog(@"stats: %.0f kbit/s, delay %.0f ms, buffer %.0f/%.0f ms, rate %.4f, underruns %llu, catch-ups %llu, lost %llu, level %.3f",
@@ -671,7 +679,7 @@ static const int kMaxSignalingAttempts = 5;
         int c = socket(AF_UNIX, SOCK_STREAM, 0);
         struct sockaddr_un a = {.sun_family = AF_UNIX};
         strlcpy(a.sun_path, path.fileSystemRepresentation, sizeof a.sun_path);
-        if (connect(c, (struct sockaddr *)&a, sizeof a) != 0) exit(3);
+        if (c < 0 || connect(c, (struct sockaddr *)&a, sizeof a) != 0) exit(3);
         char dummy = fd >= 0 ? 'F' : 'X';
         struct iovec iov = {&dummy, 1};
         char ctrl[CMSG_SPACE(sizeof(int))] = {0};

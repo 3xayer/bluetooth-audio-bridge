@@ -12,6 +12,7 @@
 #import <CoreBluetooth/CoreBluetooth.h>
 #import "LinkPriority.h"
 #import "Log.h"
+#import "MenuTimer.h"
 
 static const uint16_t kMsgSetHighPriorityStream = 201;
 static const int kDurationMs = 65000;
@@ -54,8 +55,7 @@ static const NSTimeInterval kRefreshSeconds = 50;
     _peer = peer;
     [self apply];
     if (!_refresh) {
-        _refresh = [NSTimer scheduledTimerWithTimeInterval:kRefreshSeconds target:self selector:@selector(apply)
-                                                  userInfo:nil repeats:YES];
+        _refresh = BABTimer(kRefreshSeconds, YES, ^(NSTimer *t) { [BABLinkPriority.shared apply]; });
         _refresh.tolerance = 5;
     }
 }

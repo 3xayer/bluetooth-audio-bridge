@@ -9,7 +9,7 @@ typedef NS_ENUM(NSInteger, BABRowMark) { BABRowMarkNone, BABRowMarkCheck, BABRow
 @interface BABMenuRow : NSView
 - (instancetype)initWithTitle:(NSString *)title action:(void (^)(BABMenuRow *row))action;
 @property(nonatomic) BABRowMark mark;
-@property(copy) NSString *identifier2;   // e.g. the device address
+@property(copy) NSString *address;       // of the device it stands for, if any
 @property(nonatomic) BOOL highlighted;
 @property(nonatomic) BOOL enabled;                      // NO: greyed out, ignores clicks
 @property(copy) BABRowMark (^markProvider)(void);       // optional: evaluated by -refresh
